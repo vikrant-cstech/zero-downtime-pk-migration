@@ -5,7 +5,7 @@
 | **Status** | Proposed |
 | **Challenge** | #1: Zero-Downtime PK Migration |
 | **Scope** | Change `orders.id BIGINT` (sequence) to `orders.uuid UUID` as the primary key, including every table that references it |
-| **Hard constraints** | No write is rejected or lost because of the migration, and no statement holds a write-blocking lock on the table for longer than about a second |
+| **Hard constraints** | No write is rejected or lost because of the migration, and no statement holds a write-blocking lock on the table for longer than a few hundred milliseconds |
 
 ---
 
@@ -54,7 +54,7 @@ Both statements hold an `ACCESS EXCLUSIVE` lock while they rewrite or scan 150 G
 
 1. `orders.uuid` becomes the primary key, and every foreign key points at it.
 2. Zero writes are dropped. No `INSERT`/`UPDATE`/`DELETE` fails because of the migration.
-3. No write-blocking lock is held for more than the `lock_timeout` budget (1 s). In practice locks are held for about 10 ms.
+3. No write-blocking lock is held for more than the `lock_timeout` budget (200 ms). In practice locks are held for about 10 ms.
 4. Every phase until the final cleanup can be reversed with a metadata-only operation.
 5. Existing integer ids keep resolving during a deprecation window, for API clients, caches and CDC consumers.
 
@@ -106,10 +106,12 @@ Phases 0 to 6 can each be reversed cheaply. Phase 7 is the only point of no retu
 Every DDL statement in this plan runs through one wrapper:
 
 ```sql
-SET lock_timeout      = '1s';    -- give up quickly instead of queueing traffic behind us
+SET lock_timeout      = '200ms'; -- give up quickly instead of queueing traffic behind us
 SET statement_timeout = '5s';    -- metadata-only DDL should never get close to this
--- run the DDL; on lock_not_available (55P03), retry with jittered backoff, up to N times
+-- run the DDL; on lock_not_available (55P03), retry with jittered backoff, up to ~100 times
 ```
+
+**Why 200 ms and not 1 s.** While our `ACCESS EXCLUSIVE` request waits in the lock queue, every app query on that table queues behind it, so each failed attempt stalls the app for up to `lock_timeout`. The first load test used 1 s. The `ADD COLUMN` needed 6 attempts on a busy table, which showed up as repeated stalls of about 1 s in app write latency. A short timeout with more retries turns that into a few pauses of at most 200 ms.
 
 A pre-flight check refuses to start if any transaction on the table has been open longer than 30 s. That transaction would make us wait the full `lock_timeout`, and app queries would queue behind us for that second:
 
@@ -120,7 +122,18 @@ WHERE  xact_start < now() - interval '30 seconds'
   AND  backend_type = 'client backend';
 ```
 
-**App-side invariant:** the app's `statement_timeout` (5 s) is larger than the DDL `lock_timeout` (1 s) plus the DDL run time (about 10 ms). In the worst case an app write waits about 1 s, then either runs or sees our DDL give up. It never times out. That is what "zero writes dropped" means here.
+**App-side invariant:** the app's `statement_timeout` (5 s) is larger than the DDL `lock_timeout` (200 ms) plus the DDL run time (about 10 ms). In the worst case an app write waits about 200 ms, then either runs or sees our DDL give up. It never times out. That is what "zero writes dropped" means here.
+
+### Multi-table DDL: never let the app lose a deadlock
+
+*Found by the load test (see [test/RESULTS.md](test/RESULTS.md)).* A DDL step that touches one table waits on one lock while holding none, so it can never be part of a deadlock. The PK swap touches four tables. Written naively, it locks `order_items`, then waits for `orders`. Meanwhile an app transaction that holds `orders` (it just inserted an order) waits for `order_items` (to insert the order's items). That is a deadlock cycle. PostgreSQL breaks it by aborting **whichever process runs the deadlock check first**, and that can be the app's transaction, which means a dropped write.
+
+The rule for any DDL that locks more than one table:
+
+1. Take **every** lock up front with a single `LOCK TABLE orders, order_items, payments, shipments IN ACCESS EXCLUSIVE MODE`.
+2. Cap the total wait of that one statement (`lock_timeout` and `statement_timeout`) **below the server's `deadlock_timeout`**: for example 150 ms against a 200 ms `deadlock_timeout`, or 500 ms against the default 1 s.
+
+If the locks can't all be taken in time, the migration backs off before any app process has waited long enough to run a deadlock check. The cycle dissolves without a victim, and the migration simply retries. In the test, the swap retried 4 to 6 times while a slow reader held `orders`, then held all four locks for about 10 ms. The app saw zero errors.
 
 ### Every lock this plan takes
 
@@ -136,7 +149,7 @@ WHERE  xact_start < now() - interval '30 seconds'
 | 3 | `ALTER COLUMN uuid SET NOT NULL` (scan skipped thanks to the valid CHECK) | ACCESS EXCLUSIVE | yes, briefly | ms |
 | 4 | `ADD COLUMN`, `CREATE TRIGGER` on children | ACCESS EXCLUSIVE / SHARE ROW EXCL. on the child | yes, briefly | ms |
 | 4 | `CREATE INDEX CONCURRENTLY` on children | SHARE UPDATE EXCLUSIVE | **no** | hours |
-| 6 | drop old FKs, swap PK `USING INDEX`, add new FKs `NOT VALID` | ACCESS EXCLUSIVE on `orders` and children | yes, briefly | about 10 to 50 ms total |
+| 6 | `LOCK TABLE` all four (150 ms budget), drop old FKs, swap PK `USING INDEX`, add new FKs `NOT VALID` | ACCESS EXCLUSIVE on `orders` and children | yes, briefly | about 10 to 50 ms total |
 | 6 | `VALIDATE CONSTRAINT` on new FKs | SHARE UPDATE EXCL. (child), ROW SHARE (`orders`) | **no** | one scan per child |
 
 No step scans or rewrites the table while holding a lock that blocks writes.
@@ -190,7 +203,7 @@ No step scans or rewrites the table while holding a lock that blocks writes.
 ```sql
 -- run through the lock-budget wrapper (§5)
 BEGIN;
-SET LOCAL lock_timeout = '1s';
+SET LOCAL lock_timeout = '200ms';
 ALTER TABLE orders ADD COLUMN uuid uuid;                         -- nullable, no default: catalog-only
 ALTER TABLE orders ALTER COLUMN uuid SET DEFAULT uuid_v7();      -- applies to new rows only
 COMMIT;
@@ -370,15 +383,23 @@ ALTER TABLE order_items ADD COLUMN order_uuid uuid;      -- catalog-only
 
 CREATE OR REPLACE FUNCTION order_items_sync_order_ref() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  -- Legacy writer: sets order_id only, so derive order_uuid
-  IF NEW.order_id IS NOT NULL
-     AND (NEW.order_uuid IS NULL
-          OR (TG_OP = 'UPDATE' AND NEW.order_id IS DISTINCT FROM OLD.order_id
-                               AND NEW.order_uuid IS NOT DISTINCT FROM OLD.order_uuid)) THEN
-    SELECT o.uuid INTO NEW.order_uuid FROM orders o WHERE o.id = NEW.order_id;
-  -- New writer (Phase 5+): sets order_uuid only, so derive order_id for legacy readers
-  ELSIF NEW.order_uuid IS NOT NULL AND NEW.order_id IS NULL THEN
-    SELECT o.id INTO NEW.order_id FROM orders o WHERE o.uuid = NEW.order_uuid;
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.order_uuid IS NULL AND NEW.order_id IS NOT NULL THEN        -- legacy writer
+      SELECT o.uuid INTO NEW.order_uuid FROM orders o WHERE o.id = NEW.order_id;
+    ELSIF NEW.order_id IS NULL AND NEW.order_uuid IS NOT NULL THEN     -- new writer (Phase 5+)
+      SELECT o.id INTO NEW.order_id FROM orders o WHERE o.uuid = NEW.order_uuid;
+    END IF;
+  ELSE  -- UPDATE: whichever side the writer changed wins, the other side follows
+    IF NEW.order_id IS DISTINCT FROM OLD.order_id
+       AND NEW.order_uuid IS NOT DISTINCT FROM OLD.order_uuid THEN
+      SELECT o.uuid INTO NEW.order_uuid FROM orders o WHERE o.id = NEW.order_id;
+    ELSIF NEW.order_uuid IS DISTINCT FROM OLD.order_uuid
+       AND NEW.order_id IS NOT DISTINCT FROM OLD.order_id
+       AND OLD.order_uuid IS NOT NULL THEN                            -- skip the backfill's NULL -> value
+      SELECT o.id INTO NEW.order_id FROM orders o WHERE o.uuid = NEW.order_uuid;
+    ELSIF NEW.order_uuid IS NULL AND NEW.order_id IS NOT NULL THEN     -- self-heal un-backfilled rows
+      SELECT o.uuid INTO NEW.order_uuid FROM orders o WHERE o.id = NEW.order_id;
+    END IF;
   END IF;
   RETURN NEW;
 END $$;
@@ -453,7 +474,11 @@ The swap is a single, short transaction that only changes metadata. Its precondi
 
 ```sql
 BEGIN;
-SET LOCAL lock_timeout      = '1s';
+-- 0. Take every lock first, with a total wait budget below deadlock_timeout (see §5).
+--    On timeout: ROLLBACK, sleep with jitter, retry.
+SET LOCAL lock_timeout      = '150ms';
+SET LOCAL statement_timeout = '150ms';
+LOCK TABLE orders, order_items, payments, shipments IN ACCESS EXCLUSIVE MODE;
 SET LOCAL statement_timeout = '5s';
 
 -- 1. Drop the old FKs. They depend on orders_pkey's index
@@ -476,7 +501,7 @@ COMMIT;
 ```
 
 - Referential integrity has **no gap**. The old FKs and the new ones swap atomically inside one transaction, and `NOT VALID` FKs are still enforced for every new write.
-- The transaction holds `ACCESS EXCLUSIVE` on four tables for about 10 to 50 ms. If any lock is not granted within 1 s, the whole transaction aborts with no effect and the runbook retries with backoff.
+- The transaction holds `ACCESS EXCLUSIVE` on four tables for about 10 to 50 ms (10 to 24 ms measured in the test). If the locks are not all granted within the 150 ms budget, the whole transaction aborts with no effect and the runbook retries with backoff.
 
 Then, online:
 
@@ -490,7 +515,7 @@ ALTER TABLE shipments   VALIDATE CONSTRAINT shipments_order_uuid_fkey;
 
 ### Phase 7: Contract (after a 2 to 4 week bake period)
 
-1. Stop writing `order_id` in services. Drop the child sync triggers, then `ALTER TABLE … DROP COLUMN order_id` (catalog-only, space is reclaimed lazily).
+1. Stop writing `order_id` in services. For each child, drop its sync trigger and `DROP COLUMN order_id` **in the same transaction** (catalog-only, space is reclaimed lazily). If the trigger were dropped first, new rows would arrive with a NULL `order_id` and break its `NOT NULL` constraint.
 2. Retire integer ids in the public API once traffic to the legacy endpoints reaches 0, after the deprecation notice period.
 3. On `orders`, either drop `id` along with its sequence and `orders_id_key`, or rename it to `legacy_id` and keep it for audit and support lookups.
 4. Remove the self-heal branch of `orders_uuid_guard` and keep the immutability check. Reset the autovacuum overrides.
@@ -506,7 +531,7 @@ ALTER TABLE shipments   VALIDATE CONSTRAINT shipments_order_uuid_fkey;
 | Phase 3 | `DROP INDEX CONCURRENTLY orders_uuid_key` / `orders_id_key`, `ALTER COLUMN uuid DROP NOT NULL` | online |
 | Phase 4 | Drop the child trigger, index and column | online |
 | Phase 5 | Turn the feature flags off. Reads and writes go back to `id`, which is still fully maintained by the triggers | seconds |
-| Phase 6 | Reverse swap: drop the new FKs, `DROP CONSTRAINT orders_pkey`, `ADD PRIMARY KEY USING INDEX orders_id_key`, re-add the old FKs `NOT VALID`, then `VALIDATE`. **Possible only because `orders_id_key` was kept** | ms, then online validation |
+| Phase 6 | Reverse swap, under the same up-front `LOCK TABLE` rule: drop the new FKs, `DROP CONSTRAINT orders_pkey`, `ADD PRIMARY KEY USING INDEX orders_id_key`, re-add the old FKs `NOT VALID`, then `VALIDATE`. **Possible only because `orders_id_key` was kept.** Dropping the UUID PK also drops its index, so rebuild `orders_uuid_key` `CONCURRENTLY` before trying the swap again (verified in `test/test_units.py`) | ms, then online validation |
 | Phase 7 | **Point of no return.** That is why it runs only after the bake period and after legacy traffic reaches 0 | — |
 
 ---
@@ -559,10 +584,12 @@ gantt
 | Signal | Threshold | Action |
 |---|---|---|
 | Replica lag | > 5 s | backfill backs off, then pauses |
-| Write p99 | > 1.2× baseline for 5 min | pause the backfill |
+| Write p99, or app time spent waiting on WAL (`LWLock:WALWrite`, `IO:WALSync` in `pg_stat_activity`) | > 1.2× baseline for 1 min | backfill halves its batch size, then pauses |
 | App write error attributable to the migration | ≥ 1 | stop, investigate, roll back the current phase |
 | Free disk | < 25% | pause, vacuum, add storage |
-| DDL lock retries | > 10 in a row | stop and find the long-running transaction |
+| DDL lock retries | > 50 in a row (at 200 ms each) | stop and find the long-running transaction |
+
+> **Lesson from the load test.** The backfill's main cost to the app is not row locks but **WAL**: every backfilled row is a new tuple version that must be written to the log. App commits then queue for the same WAL flush. In the test, app waits were 75 to 85% `LWLock:WALWrite`, and on a slow disk a single commit stalled for over 20 s. A throttle that only watches replica lag would miss this on a primary with no lagging replica. The driver must also watch app write latency or WAL wait time directly.
 
 ---
 
@@ -572,7 +599,7 @@ gantt
 2. **Fault injection during the rehearsal:**
    - Kill the backfill process mid-batch. It must resume with no gap (check with the 3b count).
    - Cancel `CREATE INDEX CONCURRENTLY`. The runbook must detect the INVALID index and rebuild it.
-   - Hold a long-running transaction during a DDL step. The DDL must time out and retry, and app latency stays bounded at about 1 s.
+   - Hold a long-running transaction during a DDL step. The DDL must time out and retry, and app latency stays bounded by the 200 ms `lock_timeout`.
    - Fail over the primary during the backfill. The checkpoint must survive, and the driver reconnects.
 3. **Correctness checks**, run before Phase 6 and again after it:
    - `orders`: `count(*) WHERE uuid IS NULL` = 0. Uniqueness is guaranteed by the index.
@@ -586,10 +613,11 @@ gantt
 
 | Risk | Mitigation |
 |---|---|
-| A DDL statement queues behind a long transaction and stalls traffic | 1 s `lock_timeout` with retries, plus the pre-flight check for long transactions (§5) |
+| A DDL statement queues behind a long transaction and stalls traffic | 200 ms `lock_timeout` with retries, plus the pre-flight check for long transactions (§5) |
 | Column-count-dependent `INSERT … VALUES` / `COPY` breaks in Phase 1 | Phase 0 audit of `pg_stat_statements` and the code |
 | The `NOT NULL` CHECK rejects an update to an un-backfilled row | Guard trigger self-heals NULLs before constraint checks, and the 3b sweep runs first |
 | Deadlocks between the backfill and app transactions | `FOR UPDATE SKIP LOCKED`: the backfill never waits on app locks |
+| The multi-table PK swap deadlocks with an app transaction, and PostgreSQL aborts the app's side (**seen in testing**) | Take all locks in one up-front `LOCK TABLE`, with a wait budget below `deadlock_timeout` (§5) |
 | WAL volume overwhelms replicas or the archive | Throttle on replica lag, raise `max_wal_size`, pre-size the archive |
 | Table bloat and slower scans | Aggressive per-table autovacuum during the migration, `pg_repack` afterwards |
 | CDC consumers break when the replica identity changes | CDC consumers must use `uuid` as their key before Phase 6 (exit criterion of Phase 5) |
@@ -632,6 +660,35 @@ InnoDB tables are **clustered on the PK**, so changing the PK always rebuilds th
 - [ ] Phase 6: swap committed, new FKs validated, legacy-id lookups still served
 - [ ] Bake period: 2 to 4 weeks with no rollback
 - [ ] Phase 7: legacy columns and triggers dropped, `pg_repack` done, autovacuum overrides reset
+
+---
+
+## 14. Validation: running the plan for real
+
+The whole plan was run end to end against PostgreSQL 16, with a fake app writing nonstop. The harness and full numbers are in [`test/`](test/README.md) and [`test/RESULTS.md`](test/RESULTS.md).
+
+**Setup:** 1M orders and about 5M child rows, 12 app threads at roughly 1,300 requests/s. Each request is one transaction with no retries, so any error is a dropped write. Fault injection: the backfill is killed mid-run and resumed, and a slow reader holds `orders` for 2.5 s right before the PK swap.
+
+**Results (second run, after the fixes below):**
+
+| What | Result |
+|---|---|
+| App requests failed | **0 of 122,759** |
+| Lost writes or deletes | **0**. Every order the app created exists with its children, and every deleted order is gone |
+| Final schema | PK `orders(uuid)`, 3 validated FKs to it, every UUID is v7 and encodes its row's `created_at` |
+| `SET NOT NULL` | PostgreSQL confirmed it skipped the table scan, 4 times out of 4 |
+| PK swap | backed off 6 times during the injected slow reader, then held all 4 table locks for **25 ms** |
+| App write latency during the migration | p50 6.4 ms, p99 ≤ 226 ms in every phase. One outlier of 22.8 s, traced to a WAL fsync stall on the test machine's disk (Docker Desktop on Windows logged single fsyncs of 8.6 s), with no lock wait over 1 s |
+| Trigger and rollback tests (`test_units.py`) | 21 of 21 pass, including the full Phase 6 rollback |
+
+**Design bugs the tests found and fixed in this document:**
+
+1. **Deadlock in the PK swap** (§5). The naive swap locked the child tables and `orders` one by one, in the opposite order to the app's own transactions. PostgreSQL detected the deadlock, and its victim could have been an app write. Fix: one up-front `LOCK TABLE` with a wait budget below `deadlock_timeout`.
+2. **Long app stalls from a 1 s `lock_timeout`** (§5). Each failed DDL attempt froze app traffic on the table for the full second, and it took 6 attempts. Fix: 200 ms with more retries. Together with letting the test disk settle after seeding (the first run also suffered disk stalls), Phase 1 write p99 fell from 10 s to 13 ms.
+3. **Stale `order_id` in the child sync trigger** (Phase 4). When the new app moved an item by changing `order_uuid`, the old `order_id` kept pointing at the previous order. Fix: the trigger now follows whichever side changed.
+4. **WAL, not locks, is the backfill's real cost to the app** (§9). The throttle now also watches app write latency and WAL wait time, not only replica lag.
+
+**Not covered by the test:** 500M-row scale (lock hold times don't depend on table size, but backfill time and WAL volume do, see §8), streaming replicas, CDC, caches, and `pg_repack`.
 
 ---
 
