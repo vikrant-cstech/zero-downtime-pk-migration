@@ -199,6 +199,7 @@ UPDATE orders o SET uuid = uuid_v7(o.created_at) FROM batch WHERE o.id = batch.i
 BATCH_MIN, BATCH_MAX = 1_000, 20_000
 TARGET_BATCH_MS = 200
 MAX_REPLICA_LAG_S = 5
+MAX_WAL_MB_PER_S = 20          # WAL budget for the whole server while the backfill runs
 PAUSE_BETWEEN_S = 0.02
 
 
@@ -209,9 +210,14 @@ def replica_lag_seconds(conn) -> float:
     return float(lag)
 
 
+def wal_bytes(conn) -> int:
+    (lsn,) = conn.execute("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn").fetchone()
+    return int(lsn)
+
+
 def backfill(conn, name: str, sql: str, phase: str, stop_after_batches: int | None = None) -> dict:
     batch, batches, rows = 5_000, 0, 0
-    max_batch_ms = 0.0
+    max_batch_ms, wal_sleep_s, timeouts = 0.0, 0.0, 0
     started = time.perf_counter()
     while True:
         lo, hi_water, paused = conn.execute(
@@ -227,25 +233,38 @@ def backfill(conn, name: str, sql: str, phase: str, stop_after_batches: int | No
             time.sleep(2)
             continue
         hi = min(lo + batch, hi_water)
+        wal_before = wal_bytes(conn)
         t0 = time.perf_counter()
-        with conn.transaction():
-            conn.execute("SET LOCAL statement_timeout = '5s'")
-            cur = conn.execute(sql, (lo, hi))
+        try:
+            with conn.transaction():
+                conn.execute("SET LOCAL statement_timeout = '2s'")    # below the app's 5 s (DESIGN.md §5)
+                cur = conn.execute(sql, (lo, hi))
+                conn.execute(
+                    "UPDATE migration_checkpoint SET last_id = %s, updated_at = now() WHERE name = %s", (hi, name)
+                )
             rows += cur.rowcount
-            conn.execute(
-                "UPDATE migration_checkpoint SET last_id = %s, updated_at = now() WHERE name = %s", (hi, name)
-            )
-        elapsed_ms = (time.perf_counter() - t0) * 1000
+        except errors.QueryCanceled:          # batch too slow: it rolled back, checkpoint unchanged
+            timeouts += 1
+            batch = max(BATCH_MIN, batch // 4)
+            time.sleep(1)
+            continue
+        elapsed_s = time.perf_counter() - t0
+        elapsed_ms = elapsed_s * 1000
         max_batch_ms = max(max_batch_ms, elapsed_ms)
         batch = min(BATCH_MAX, int(batch * 1.25)) if elapsed_ms < TARGET_BATCH_MS else max(BATCH_MIN, batch // 2)
         batches += 1
-        time.sleep(PAUSE_BETWEEN_S)
+        # WAL budget: app commits queue behind the same WAL flushes, so pace the server's WAL rate.
+        wal_mb = (wal_bytes(conn) - wal_before) / 1e6
+        pause = max(PAUSE_BETWEEN_S, wal_mb / MAX_WAL_MB_PER_S - elapsed_s)
+        wal_sleep_s += pause - PAUSE_BETWEEN_S
+        time.sleep(pause)
         if stop_after_batches and batches >= stop_after_batches:
             break
     total_ms = (time.perf_counter() - started) * 1000
     result = dict(rows=rows, batches=batches, max_batch_ms=round(max_batch_ms, 1))
     log(phase, f"backfill {name}", total_ms,
-        note=f"({rows:,} rows, {batches} batches, slowest batch {max_batch_ms:.0f} ms)")
+        note=f"({rows:,} rows, {batches} batches, slowest batch {max_batch_ms:.0f} ms, "
+             f"{wal_sleep_s:.1f} s paused for the WAL budget, {timeouts} batches timed out and retried)")
     return result
 
 

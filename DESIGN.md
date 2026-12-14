@@ -60,7 +60,7 @@ Both statements hold an `ACCESS EXCLUSIVE` lock while they rewrite or scan 150 G
 
 **Non-goals**
 
-- Reclaiming disk space during the migration. That is done afterwards with `pg_repack` (§9).
+- Reclaiming disk space during the migration. That is done afterwards with `pg_repack` (Phase 7).
 - Changing how the table is sharded or partitioned.
 - Hiding creation time. UUIDv7 encodes a millisecond timestamp (see §11).
 
@@ -113,7 +113,7 @@ SET statement_timeout = '5s';    -- metadata-only DDL should never get close to 
 
 **Why 200 ms and not 1 s.** While our `ACCESS EXCLUSIVE` request waits in the lock queue, every app query on that table queues behind it, so each failed attempt stalls the app for up to `lock_timeout`. The first load test used 1 s. The `ADD COLUMN` needed 6 attempts on a busy table, which showed up as repeated stalls of about 1 s in app write latency. A short timeout with more retries turns that into a few pauses of at most 200 ms.
 
-A pre-flight check refuses to start if any transaction on the table has been open longer than 30 s. That transaction would make us wait the full `lock_timeout`, and app queries would queue behind us for that second:
+A pre-flight check refuses to start if any transaction on the table has been open longer than 30 s. That transaction would make us wait the full `lock_timeout` on every attempt, and app queries would queue behind us each time:
 
 ```sql
 SELECT pid, now() - xact_start AS age, state, left(query, 80)
@@ -133,7 +133,7 @@ The rule for any DDL that locks more than one table:
 1. Take **every** lock up front with a single `LOCK TABLE orders, order_items, payments, shipments IN ACCESS EXCLUSIVE MODE`.
 2. Cap the total wait of that one statement (`lock_timeout` and `statement_timeout`) **below the server's `deadlock_timeout`**: for example 150 ms against a 200 ms `deadlock_timeout`, or 500 ms against the default 1 s.
 
-If the locks can't all be taken in time, the migration backs off before any app process has waited long enough to run a deadlock check. The cycle dissolves without a victim, and the migration simply retries. In the test, the swap retried 4 to 6 times while a slow reader held `orders`, then held all four locks for about 10 ms. The app saw zero errors.
+If the locks can't all be taken in time, the migration backs off before any app process has waited long enough to run a deadlock check. The cycle dissolves without a victim, and the migration simply retries. In the test, the swap retried 4 to 6 times while a slow reader held `orders`, then held all four locks for 9 to 33 ms. The app saw zero errors.
 
 ### Every lock this plan takes
 
@@ -142,7 +142,7 @@ If the locks can't all be taken in time, the migration backs off before any app 
 | 1 | `ADD COLUMN uuid uuid` (nullable, no default) | ACCESS EXCLUSIVE | yes, briefly | ms (catalog only) |
 | 1 | `ALTER COLUMN uuid SET DEFAULT uuid_v7()` | ACCESS EXCLUSIVE | yes, briefly | ms (catalog only, applies to future rows) |
 | 1 | `CREATE TRIGGER orders_uuid_guard` | SHARE ROW EXCLUSIVE | yes, briefly | ms |
-| 2 | backfill `UPDATE` of a batch of ≤10k rows | ROW EXCLUSIVE + row locks | only the rows in that batch | about 100 ms per batch |
+| 2 | backfill `UPDATE` of a batch of ≤20k rows | ROW EXCLUSIVE + row locks | only the rows in that batch | about 100 ms per batch |
 | 3 | `CREATE UNIQUE INDEX CONCURRENTLY` | SHARE UPDATE EXCLUSIVE | **no** | hours |
 | 3 | `ADD CONSTRAINT … CHECK (uuid IS NOT NULL) NOT VALID` | ACCESS EXCLUSIVE | yes, briefly | ms |
 | 3 | `VALIDATE CONSTRAINT` | SHARE UPDATE EXCLUSIVE | **no** | one table scan |
@@ -262,14 +262,15 @@ WHERE  o.id = batch.id;
 ```
 
 - `SKIP LOCKED` means the backfill never waits on app transactions, so it can never be part of a deadlock and can never cause an app transaction to be aborted. Skipped rows are picked up by the sweep in Phase 3. In practice the guard trigger has usually already filled them, since being locked means the app was updating them.
-- App transactions can wait on a backfill batch, but only for that batch's duration (target 200 ms, hard cap `statement_timeout = 5s`).
+- App transactions can wait on a backfill batch, but only for that batch's duration (target 200 ms, hard cap `statement_timeout = 2s`, below the app's 5 s). A batch that hits the cap rolls back and is retried smaller. The cap does not cover the commit's WAL flush, which is one reason for the WAL budget below.
 - The column is **not indexed yet**. The backfill does no index maintenance, and updates can be HOT (heap-only tuple) whenever the page has room. This is why the unique index is built after the backfill.
 
-**Adaptive, resumable driver** (Python/psycopg 3, about 50 lines):
+**Adaptive, resumable driver** (Python/psycopg 3, about 70 lines):
 
 ```python
 import time
 import psycopg
+from psycopg import errors
 
 BACKFILL_SQL = """
 WITH batch AS (
@@ -283,6 +284,7 @@ UPDATE orders o SET uuid = uuid_v7(o.created_at) FROM batch WHERE o.id = batch.i
 BATCH_MIN, BATCH_MAX = 1_000, 20_000
 TARGET_BATCH_MS = 200          # grow the batch while under this, shrink when over
 MAX_REPLICA_LAG_S = 5          # protect read replicas
+MAX_WAL_MB_PER_S = 20          # WAL budget for the whole server, app included (~1.7 TB/day)
 PAUSE_BETWEEN_S = 0.05         # leave the primary some breathing room
 
 
@@ -291,6 +293,11 @@ def replica_lag_seconds(conn) -> float:
         "SELECT COALESCE(MAX(EXTRACT(EPOCH FROM replay_lag)), 0) FROM pg_stat_replication"
     ).fetchone()
     return float(lag)
+
+
+def wal_bytes(conn) -> int:
+    (lsn,) = conn.execute("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn").fetchone()
+    return int(lsn)
 
 
 def run(dsn: str, name: str = "orders_uuid") -> None:
@@ -312,30 +319,39 @@ def run(dsn: str, name: str = "orders_uuid") -> None:
                 continue
 
             hi = min(lo + batch, hi_water)
+            wal_before = wal_bytes(conn)
             started = time.monotonic()
-            with conn.transaction():                       # batch and checkpoint commit together
-                conn.execute("SET LOCAL statement_timeout = '5s'")
-                conn.execute(BACKFILL_SQL, (lo, hi))
-                conn.execute(
-                    "UPDATE migration_checkpoint SET last_id = %s, updated_at = now() WHERE name = %s",
-                    (hi, name),
-                )
-            elapsed_ms = (time.monotonic() - started) * 1000
+            try:
+                with conn.transaction():                   # batch and checkpoint commit together
+                    conn.execute("SET LOCAL statement_timeout = '2s'")   # below the app's 5 s
+                    conn.execute(BACKFILL_SQL, (lo, hi))
+                    conn.execute(
+                        "UPDATE migration_checkpoint SET last_id = %s, updated_at = now() WHERE name = %s",
+                        (hi, name),
+                    )
+            except errors.QueryCanceled:                   # rolled back, checkpoint unchanged
+                batch = max(BATCH_MIN, batch // 4)
+                time.sleep(1)
+                continue
+            elapsed_s = time.monotonic() - started
 
             # AIMD: grow slowly while healthy, back off hard when slow
-            if elapsed_ms < TARGET_BATCH_MS:
+            if elapsed_s * 1000 < TARGET_BATCH_MS:
                 batch = min(BATCH_MAX, int(batch * 1.25))
             else:
                 batch = max(BATCH_MIN, batch // 2)
-            time.sleep(PAUSE_BETWEEN_S)
+
+            # WAL budget: app commits wait on the same WAL flushes, so pace the WAL rate
+            wal_mb = (wal_bytes(conn) - wal_before) / 1e6
+            time.sleep(max(PAUSE_BETWEEN_S, wal_mb / MAX_WAL_MB_PER_S - elapsed_s))
 ```
 
 Operational properties:
 
 - **Crash-safe and resumable.** The checkpoint commits in the same transaction as the batch, so a killed process restarts exactly where it stopped, with no gaps and no double work.
-- **Self-throttling.** It backs off on replica lag and on slow batches. It can be paused instantly with `UPDATE migration_checkpoint SET paused = true`.
+- **Self-throttling.** It backs off on replica lag and on slow batches, and paces itself to a WAL budget (see the lesson in §9). It can be paused instantly with `UPDATE migration_checkpoint SET paused = true`.
 - **Ranges are by `id`**, not `OFFSET`. Every batch is a PK range scan whatever its position in the table. Gaps in the sequence only make some batches smaller.
-- At a sustained 20k rows/s, the 500M rows take about 7 hours. We budget 1 to 2 days with throttling at peak.
+- At a sustained 20k rows/s, the 500M rows take about 7 hours. In practice the WAL budget is the limit: 150 to 300 GB of WAL at 20 MB/s is 2 to 4 hours of pure WAL time, spread over 1 to 2 days with throttling at peak. Raise the budget off-peak if the disks and replicas have headroom.
 
 ### Phase 3: Unique index and NOT NULL
 
@@ -501,7 +517,7 @@ COMMIT;
 ```
 
 - Referential integrity has **no gap**. The old FKs and the new ones swap atomically inside one transaction, and `NOT VALID` FKs are still enforced for every new write.
-- The transaction holds `ACCESS EXCLUSIVE` on four tables for about 10 to 50 ms (10 to 24 ms measured in the test). If the locks are not all granted within the 150 ms budget, the whole transaction aborts with no effect and the runbook retries with backoff.
+- The transaction holds `ACCESS EXCLUSIVE` on four tables for about 10 to 50 ms (9 to 33 ms measured across the test runs). If the locks are not all granted within the 150 ms budget, the whole transaction aborts with no effect and the runbook retries with backoff.
 
 Then, online:
 
@@ -575,21 +591,22 @@ gantt
 - Write latency p50/p99, compared with the same hour last week.
 - Lock waits: `pg_locks` where `granted = false`, plus `log_lock_waits = on` with `deadlock_timeout = 200ms`.
 - Replica `replay_lag`, WAL generation rate, WAL archive backlog, free disk.
-- Backfill progress: `last_id / target_max_id`, current batch size, rows/s.
+- Backfill progress: `last_id / target_max_id`, current batch size, rows/s, WAL MB/s against the budget.
 - `n_dead_tup` and the last autovacuum time for each table.
 - CDC connector lag and consumer lag.
 
-**Abort or pause triggers.** The backfill pauses itself on the first two. On-call acts on the others.
+**Abort or pause triggers.** The backfill throttles itself on the first two. On-call acts on the others.
 
 | Signal | Threshold | Action |
 |---|---|---|
 | Replica lag | > 5 s | backfill backs off, then pauses |
-| Write p99, or app time spent waiting on WAL (`LWLock:WALWrite`, `IO:WALSync` in `pg_stat_activity`) | > 1.2× baseline for 1 min | backfill halves its batch size, then pauses |
+| WAL generation rate | > budget (20 MB/s) | backfill sleeps until the server is back under budget |
+| App write p99 | > 1.2× baseline for 1 min | lower the WAL budget, or pause the backfill (`paused = true`) |
 | App write error attributable to the migration | ≥ 1 | stop, investigate, roll back the current phase |
 | Free disk | < 25% | pause, vacuum, add storage |
 | DDL lock retries | > 50 in a row (at 200 ms each) | stop and find the long-running transaction |
 
-> **Lesson from the load test.** The backfill's main cost to the app is not row locks but **WAL**: every backfilled row is a new tuple version that must be written to the log. App commits then queue for the same WAL flush. In the test, app waits were 75 to 85% `LWLock:WALWrite`, and on a slow disk a single commit stalled for over 20 s. A throttle that only watches replica lag would miss this on a primary with no lagging replica. The driver must also watch app write latency or WAL wait time directly.
+> **Lesson from the load test.** The backfill's main cost to the app is not row locks but **WAL**: every backfilled row is a new tuple version that must be written to the log, and app commits wait for the same WAL flushes. On the test machine, app waits were mostly WAL flushes (`LWLock:WALWrite`, `IO:WALSync`) even with no migration running. Without a WAL limit the backfill ran as fast as the disk allowed: app write p99 reached 226 ms and single backfill batches stalled for up to 12 s in commit. A throttle that only watches replica lag misses this on a primary with no lagging replica, so the driver also paces itself to a WAL budget. With a 20 MB/s budget, write p99 stayed under 51 ms in every phase.
 
 ---
 
@@ -667,18 +684,18 @@ InnoDB tables are **clustered on the PK**, so changing the PK always rebuilds th
 
 The whole plan was run end to end against PostgreSQL 16, with a fake app writing nonstop. The harness and full numbers are in [`test/`](test/README.md) and [`test/RESULTS.md`](test/RESULTS.md).
 
-**Setup:** 1M orders and about 5M child rows, 12 app threads at roughly 1,300 requests/s. Each request is one transaction with no retries, so any error is a dropped write. Fault injection: the backfill is killed mid-run and resumed, and a slow reader holds `orders` for 2.5 s right before the PK swap.
+**Setup:** 1M orders and about 5M child rows, 12 app threads at roughly 1,100 to 2,000 requests/s. Each request is one transaction with no retries, so any error is a dropped write. Fault injection: the backfill is killed mid-run and resumed, and a slow reader holds `orders` for 2.5 s right before the PK swap.
 
-**Results (second run, after the fixes below):**
+**Results (latest run, after the fixes below):**
 
 | What | Result |
 |---|---|
-| App requests failed | **0 of 122,759** |
-| Lost writes or deletes | **0**. Every order the app created exists with its children, and every deleted order is gone |
+| App requests failed | **0 of 252,787** |
+| Lost writes or deletes | **0**. All 51,009 orders the app created exist with their children, and every deleted order is gone |
 | Final schema | PK `orders(uuid)`, 3 validated FKs to it, every UUID is v7 and encodes its row's `created_at` |
 | `SET NOT NULL` | PostgreSQL confirmed it skipped the table scan, 4 times out of 4 |
-| PK swap | backed off 6 times during the injected slow reader, then held all 4 table locks for **25 ms** |
-| App write latency during the migration | p50 6.4 ms, p99 ≤ 226 ms in every phase. One outlier of 22.8 s, traced to a WAL fsync stall on the test machine's disk (Docker Desktop on Windows logged single fsyncs of 8.6 s), with no lock wait over 1 s |
+| PK swap | backed off 5 times during the injected slow reader, then held all 4 table locks for **33 ms** |
+| App write latency during the migration | p50 5.5 ms, p99 ≤ 51 ms in every phase (baseline p99 7.8 ms). One outlier of 22 s in Phase 4. No lock wait over 200 ms was logged during the whole run, so it was the disk of the test machine (Docker Desktop on Windows, which logged single fsyncs of 8.6 s in an earlier run), not a lock |
 | Trigger and rollback tests (`test_units.py`) | 21 of 21 pass, including the full Phase 6 rollback |
 
 **Design bugs the tests found and fixed in this document:**
@@ -686,7 +703,7 @@ The whole plan was run end to end against PostgreSQL 16, with a fake app writing
 1. **Deadlock in the PK swap** (§5). The naive swap locked the child tables and `orders` one by one, in the opposite order to the app's own transactions. PostgreSQL detected the deadlock, and its victim could have been an app write. Fix: one up-front `LOCK TABLE` with a wait budget below `deadlock_timeout`.
 2. **Long app stalls from a 1 s `lock_timeout`** (§5). Each failed DDL attempt froze app traffic on the table for the full second, and it took 6 attempts. Fix: 200 ms with more retries. Together with letting the test disk settle after seeding (the first run also suffered disk stalls), Phase 1 write p99 fell from 10 s to 13 ms.
 3. **Stale `order_id` in the child sync trigger** (Phase 4). When the new app moved an item by changing `order_uuid`, the old `order_id` kept pointing at the previous order. Fix: the trigger now follows whichever side changed.
-4. **WAL, not locks, is the backfill's real cost to the app** (§9). The throttle now also watches app write latency and WAL wait time, not only replica lag.
+4. **WAL, not locks, is the backfill's real cost to the app** (§9). Without a WAL limit, write p99 reached 226 ms during the backfills. Fix: the driver paces itself to a WAL budget (20 MB/s), and its batch `statement_timeout` (2 s) is now below the app's (5 s). Write p99 then stayed under 51 ms in every phase, at the cost of a slower backfill (about 2.7 minutes instead of 1.6 for 6M rows).
 
 **Not covered by the test:** 500M-row scale (lock hold times don't depend on table size, but backfill time and WAL volume do, see §8), streaming replicas, CDC, caches, and `pg_repack`.
 

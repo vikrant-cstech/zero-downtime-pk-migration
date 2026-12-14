@@ -24,7 +24,7 @@ Fault injection built into `run_test.py`:
 Start a throwaway PostgreSQL 16 (port 55432, localhost only):
 
 ```powershell
-docker run -d --name pkmig-pg16 -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:16 -c shared_buffers=512MB -c max_wal_size=4GB -c deadlock_timeout=200ms -c max_connections=200
+docker run -d --name pkmig-pg16 -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 postgres:16 -c shared_buffers=512MB -c max_wal_size=4GB -c deadlock_timeout=200ms -c log_lock_waits=on -c max_connections=200
 ```
 
 Install the driver:
@@ -33,7 +33,7 @@ Install the driver:
 python -m venv .venv; .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-Run the end-to-end test (1M orders takes about 5 minutes):
+Run the end-to-end test (1M orders takes about 7 minutes):
 
 ```powershell
 .venv\Scripts\python run_test.py --orders 1000000 --workers 12
